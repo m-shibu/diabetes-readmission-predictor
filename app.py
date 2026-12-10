@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from features import clean_shap_feature_name, format_admin_category_label
+
 # -----------------------------------------------------------------------------
 # Paths and project constants
 # -----------------------------------------------------------------------------
@@ -248,7 +250,7 @@ def format_category_option(field: str, value: str) -> str:
         return CATEGORY_DISPLAY_LABELS[field][value]
     # The administrative lookup values are already descriptive strings.
     if field in {"admission_type_id", "discharge_disposition_id", "admission_source_id"}:
-        return value.replace("_", " ").strip().capitalize()
+        return format_admin_category_label(field, value)
     return value
 
 
@@ -421,43 +423,6 @@ def render_input_form(raw_features: list[str], schema: dict) -> tuple[bool, dict
     }
     return submitted, normalized_values
 
-
-ENGINEERED_SHAP_LABELS = {
-    "age_midpoint": "Approximate age (age-band midpoint)",
-    "prior_total_visits": "Total previous-year healthcare visits",
-    "medications_per_day": "Medications per hospital day",
-    "labs_per_day": "Laboratory procedures per hospital day",
-    "medication_change_count": "Number of diabetes medications changed",
-}
-
-
-def clean_shap_feature_name(name: Any, encoded_value: float | None = None) -> str:
-    """Translate transformed pipeline feature names into presentation-friendly labels."""
-    text = str(name)
-    if "__" in text:
-        text = text.split("__", 1)[1]
-
-    if text in ENGINEERED_SHAP_LABELS:
-        return ENGINEERED_SHAP_LABELS[text]
-
-    for raw_field in sorted(FRIENDLY_LABELS, key=len, reverse=True):
-        friendly = FRIENDLY_LABELS[raw_field]
-        if text == raw_field:
-            return friendly
-        prefix = raw_field + "_"
-        if text.startswith(prefix):
-            category = text[len(prefix):]
-            category_label = format_category_option(raw_field, category)
-            if encoded_value is not None:
-                state = "selected" if float(encoded_value) >= 0.5 else "not selected"
-                return f"{friendly}: {category_label} ({state})"
-            return f"{friendly}: {category_label}"
-
-    # Handle engineered diagnosis features if present in a future model variant.
-    if text.endswith("_chapter"):
-        diagnosis = text.replace("_chapter", "").replace("diag_", "Diagnosis ")
-        return f"{diagnosis.title()} chapter"
-    return text.replace("_", " ").strip().capitalize()
 
 
 def normalize_binary_shap_values(raw_values: Any, expected_value: Any) -> tuple[np.ndarray, float]:
@@ -684,7 +649,7 @@ def main() -> None:
         if GLOBAL_SHAP_PATH.exists():
             st.image(
                 str(GLOBAL_SHAP_PATH),
-                caption="Global mean absolute SHAP importance from the model-development analysis.",
+                caption="Global mean absolute SHAP importance for positive readmission; feature names are translated into readable labels.",
                 use_container_width=True,
             )
         else:

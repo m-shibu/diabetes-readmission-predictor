@@ -1,0 +1,6 @@
+{
+  "positive_class": 1,
+  "threshold": 0.08556554466485977,
+  "selection_method": "maximize F2 on development-set grouped out-of-fold probabilities",
+  "clinical_validation": false
+}

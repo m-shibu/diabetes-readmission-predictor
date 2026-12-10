@@ -204,3 +204,133 @@ class ClinicalFeatureEngineer(BaseEstimator, TransformerMixin):
         if columns != list(self.feature_names_in_):
             raise ValueError("input_features must match the columns used in fit().")
         return np.asarray(self._output_columns(columns), dtype=object)
+
+
+# ---------------------------------------------------------------------------
+# Shared presentation labels for local and global SHAP explanations.
+# This helper is intentionally in the same importable module as the fitted
+# transformer so both Colab and Streamlit use exactly the same label logic.
+# ---------------------------------------------------------------------------
+SHAP_FRIENDLY_RAW_LABELS = {
+    "age": "Age group",
+    "admission_type_id": "Admission type",
+    "discharge_disposition_id": "Discharge disposition",
+    "admission_source_id": "Admission source",
+    "time_in_hospital": "Length of hospital stay (days)",
+    "num_lab_procedures": "Number of laboratory procedures",
+    "num_procedures": "Number of procedures",
+    "num_medications": "Number of medications",
+    "number_outpatient": "Outpatient visits in previous year",
+    "number_emergency": "Emergency visits in previous year",
+    "number_inpatient": "Inpatient visits in previous year",
+    "number_diagnoses": "Number of diagnoses",
+    "max_glu_serum": "Maximum glucose serum result",
+    "A1Cresult": "HbA1c result",
+    "insulin": "Insulin treatment",
+    "change": "Diabetes medication regimen changed",
+    "diabetesMed": "Diabetes medication prescribed",
+}
+
+SHAP_ENGINEERED_LABELS = {
+    "age_midpoint": "Approximate age (age-band midpoint)",
+    "prior_total_visits": "Total previous-year healthcare visits",
+    "medications_per_day": "Medications per hospital day",
+    "labs_per_day": "Laboratory procedures per hospital day",
+    "medication_change_count": "Number of diabetes medications changed",
+    "diag_1_chapter": "Primary diagnosis chapter",
+    "diag_2_chapter": "Secondary diagnosis chapter",
+    "diag_3_chapter": "Tertiary diagnosis chapter",
+}
+
+ADMIN_CATEGORY_LABELS = {
+    "discharge_disposition_id": {
+        "discharged/transferred to snf": "Discharged/transferred to a skilled nursing facility (SNF)",
+        "discharged to snf": "Discharged to a skilled nursing facility (SNF)",
+        "discharged/transferred to another rehab fac including rehab units of a hospital": (
+            "Transferred to another rehabilitation facility (including hospital rehabilitation units)"
+        ),
+        "discharged/transferred to another rehab facility including rehab units of a hospital": (
+            "Transferred to another rehabilitation facility (including hospital rehabilitation units)"
+        ),
+    }
+}
+
+
+def format_admin_category_label(field: str, value: object) -> str:
+    """Expand abbreviated administrative mapping labels without changing model values."""
+    text = str(value).strip()
+    normalized = re.sub(r"\s+", " ", text.lower())
+    field_labels = ADMIN_CATEGORY_LABELS.get(field, {})
+    if normalized in field_labels:
+        return field_labels[normalized]
+    # Preserve standard abbreviations such as SNF in any otherwise unmapped label.
+    text = re.sub(r"\bsnf\b", "skilled nursing facility (SNF)", text, flags=re.IGNORECASE)
+    text = re.sub(r"\brehab fac\b", "rehabilitation facility", text, flags=re.IGNORECASE)
+    text = re.sub(r"\brehab units\b", "rehabilitation units", text, flags=re.IGNORECASE)
+    return text.replace("_", " ").strip().capitalize()
+
+
+def clean_shap_feature_name(name: object, encoded_value: float | None = None) -> str:
+    """Convert transformed pipeline feature names to consistent human-readable labels.
+
+    If encoded_value is supplied for a local one-hot feature, annotate whether
+    that category was selected for the explained encounter. Global SHAP charts
+    omit this annotation because they summarize many encounters.
+    """
+    text = str(name)
+    if "__" in text:
+        text = text.split("__", 1)[1]
+
+    if text in SHAP_ENGINEERED_LABELS:
+        return SHAP_ENGINEERED_LABELS[text]
+
+    for raw_field in sorted(SHAP_FRIENDLY_RAW_LABELS, key=len, reverse=True):
+        friendly = SHAP_FRIENDLY_RAW_LABELS[raw_field]
+        if text == raw_field:
+            return friendly
+        prefix = raw_field + "_"
+        if text.startswith(prefix):
+            category = text[len(prefix):]
+            if raw_field in ADMIN_CATEGORY_LABELS or raw_field in {
+                "admission_type_id", "admission_source_id"
+            }:
+                category_label = format_admin_category_label(raw_field, category)
+            elif raw_field == "change":
+                category_label = {
+                    "Ch": "Changed during encounter (Ch)",
+                    "No": "No change recorded (No)",
+                }.get(category, category)
+            elif raw_field == "A1Cresult":
+                category_label = {
+                    "None": "Not measured (None)", "Norm": "Normal (Norm)",
+                    ">7": "Above 7 (dataset category >7)", ">8": "Above 8 (dataset category >8)",
+                }.get(category, category)
+            elif raw_field == "max_glu_serum":
+                category_label = {
+                    "None": "Not measured (None)", "Norm": "Normal (Norm)",
+                    ">200": "Above 200 (dataset category >200)", ">300": "Above 300 (dataset category >300)",
+                }.get(category, category)
+            elif raw_field == "insulin":
+                category_label = {
+                    "No": "No insulin prescribed (No)",
+                    "Steady": "Insulin dose unchanged (Steady)",
+                    "Up": "Insulin dose increased (Up)",
+                    "Down": "Insulin dose decreased (Down)",
+                }.get(category, category)
+            elif raw_field == "diabetesMed":
+                category_label = {
+                    "Yes": "Diabetes medication prescribed (Yes)",
+                    "No": "No diabetes medication prescribed (No)",
+                }.get(category, category)
+            else:
+                category_label = category.replace("_", " ").strip()
+
+            if encoded_value is not None:
+                state = "selected" if float(encoded_value) >= 0.5 else "not selected"
+                return f"{friendly}: {category_label} ({state})"
+            return f"{friendly}: {category_label}"
+
+    if text.endswith("_chapter"):
+        diagnosis = text.replace("_chapter", "").replace("diag_", "Diagnosis ")
+        return f"{diagnosis.title()} chapter"
+    return text.replace("_", " ").strip().capitalize()

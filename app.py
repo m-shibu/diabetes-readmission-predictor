@@ -32,6 +32,7 @@ LOGO_PATH = ASSET_DIR / "project_logo.png"
 APP_TITLE = "Diabetes Readmission Predictor"
 MISSING_OPTION = "Missing"
 REFERENCE_PREVALENCE = 0.111  # Approximate dataset reference rate supplied by the project team.
+NEAR_THRESHOLD_MARGIN = 0.01  # UX warning only: within one percentage point of the operating threshold.
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -148,7 +149,7 @@ FRIENDLY_LABELS = {
     "max_glu_serum": "Maximum glucose serum result",
     "A1Cresult": "HbA1c result",
     "insulin": "Insulin change",
-    "change": "Medication changed",
+    "change": "Diabetes medication regimen changed",
     "diabetesMed": "Diabetes medication prescribed",
 }
 
@@ -173,9 +174,51 @@ NUMERIC_HELP = {
 }
 
 CATEGORICAL_HELP = {
-    "A1Cresult": 'The value "None" means the HbA1c test was not measured.',
-    "max_glu_serum": 'The value "None" means the maximum glucose serum test was not measured.',
+    "A1Cresult": (
+        '"None" means the HbA1c test was not measured; "Norm" means normal; '
+        ">7 and >8 are the dataset elevated-result categories."
+    ),
+    "max_glu_serum": (
+        '"None" means the maximum glucose serum test was not measured; "Norm" means normal. '
+        ">200 and >300 are the dataset elevated-result categories."
+    ),
     "age": "Age is represented by the dataset's original age bands.",
+    "change": "Ch means a change in the diabetes medication regimen was recorded during this encounter; No means no change was recorded.",
+    "insulin": "Up = dose increased; Down = dose decreased; Steady = no dose change; No = insulin was not prescribed.",
+}
+
+# Use understandable illustrative starting values instead of the first alphabetically
+# sorted category (which can be a child age band or an unusual discharge code).
+# These defaults are interface examples, not representative patient data.
+INITIAL_CATEGORY_PREFERENCES = {
+    "age": ["[50-60)", "[60-70)", "[40-50)"],
+    "admission_type_id": ["elective", "urgent"],
+    "discharge_disposition_id": ["discharged to home", "home"],
+    "admission_source_id": ["physician referral", "clinic referral", "physician"],
+    "max_glu_serum": ["none"],
+    "A1Cresult": ["none"],
+    "insulin": ["no"],
+    "change": ["no"],
+    "diabetesMed": ["yes"],
+}
+
+CATEGORY_DISPLAY_LABELS = {
+    "change": {"Ch": "Changed during encounter (Ch)", "No": "No change recorded (No)"},
+    "insulin": {
+        "No": "No insulin prescribed (No)",
+        "Steady": "Insulin dose unchanged (Steady)",
+        "Up": "Insulin dose increased (Up)",
+        "Down": "Insulin dose decreased (Down)",
+    },
+    "diabetesMed": {"Yes": "Diabetes medication prescribed (Yes)", "No": "No diabetes medication prescribed (No)"},
+    "A1Cresult": {
+        "None": "Not measured (None)", "Norm": "Normal (Norm)",
+        ">7": "Above 7 (dataset category >7)", ">8": "Above 8 (dataset category >8)",
+    },
+    "max_glu_serum": {
+        "None": "Not measured (None)", "Norm": "Normal (Norm)",
+        ">200": "Above 200 (dataset category >200)", ">300": "Above 300 (dataset category >300)",
+    },
 }
 
 
@@ -195,6 +238,18 @@ def get_category_options(field: str, field_schema: dict) -> list[str]:
     if MISSING_OPTION not in options:
         options.append(MISSING_OPTION)
     return options
+
+
+def format_category_option(field: str, value: str) -> str:
+    """Show a readable label while preserving the original model category value."""
+    if value == MISSING_OPTION:
+        return "Missing / not recorded"
+    if value in CATEGORY_DISPLAY_LABELS.get(field, {}):
+        return CATEGORY_DISPLAY_LABELS[field][value]
+    # The administrative lookup values are already descriptive strings.
+    if field in {"admission_type_id", "discharge_disposition_id", "admission_source_id"}:
+        return value.replace("_", " ").strip().capitalize()
+    return value
 
 
 def _find_option(options: list[str], phrases: list[str], fallback: str | None = None) -> str:
@@ -294,16 +349,19 @@ def initialize_widget_state(raw_features: list[str], schema: dict) -> None:
             st.session_state[key] = _as_finite_number(field_schema.get("median_observed"), 0.0)
         else:
             options = get_category_options(field, field_schema)
-            # Start with the most common available category; Missing remains selectable.
-            st.session_state[key] = options[0] if options else MISSING_OPTION
+            preferred = INITIAL_CATEGORY_PREFERENCES.get(field, [])
+            st.session_state[key] = _find_option(
+                options, preferred, fallback=MISSING_OPTION
+            )
 
 
 def render_input_form(raw_features: list[str], schema: dict) -> tuple[bool, dict[str, Any]]:
     values: dict[str, Any] = {}
-    with st.form("encounter_input_form", clear_on_submit=False):
+    with st.form("encounter_input_form", clear_on_submit=False, enter_to_submit=False):
         st.subheader("Hospital encounter information")
         st.caption(
-            "Enter one hospital encounter. The form fields are the 17 raw inputs expected by the trained model."
+            "Enter one hospital encounter. The form fields are the 17 raw inputs expected by the trained model. "
+            "Initial values are illustrative starting values; replace them with encounter details or use a sidebar demo preset."
         )
         for group_name, group_fields in FIELD_GROUPS.items():
             available = [field for field in group_fields if field in raw_features]
@@ -350,6 +408,7 @@ def render_input_form(raw_features: list[str], schema: dict) -> tuple[bool, dict
                             options=options,
                             key=widget_key,
                             help=CATEGORICAL_HELP.get(field),
+                            format_func=lambda value, field=field: format_category_option(field, value),
                         )
         st.markdown("---")
         submitted = st.form_submit_button("Predict 30-day readmission", type="primary", use_container_width=True)
@@ -363,11 +422,42 @@ def render_input_form(raw_features: list[str], schema: dict) -> tuple[bool, dict
     return submitted, normalized_values
 
 
-def clean_shap_feature_name(name: Any) -> str:
+ENGINEERED_SHAP_LABELS = {
+    "age_midpoint": "Approximate age (age-band midpoint)",
+    "prior_total_visits": "Total previous-year healthcare visits",
+    "medications_per_day": "Medications per hospital day",
+    "labs_per_day": "Laboratory procedures per hospital day",
+    "medication_change_count": "Number of diabetes medications changed",
+}
+
+
+def clean_shap_feature_name(name: Any, encoded_value: float | None = None) -> str:
+    """Translate transformed pipeline feature names into presentation-friendly labels."""
     text = str(name)
-    text = re.sub(r"^(numeric|utilization|categorical)__", "", text)
-    text = text.replace("_", " ")
-    return text
+    if "__" in text:
+        text = text.split("__", 1)[1]
+
+    if text in ENGINEERED_SHAP_LABELS:
+        return ENGINEERED_SHAP_LABELS[text]
+
+    for raw_field in sorted(FRIENDLY_LABELS, key=len, reverse=True):
+        friendly = FRIENDLY_LABELS[raw_field]
+        if text == raw_field:
+            return friendly
+        prefix = raw_field + "_"
+        if text.startswith(prefix):
+            category = text[len(prefix):]
+            category_label = format_category_option(raw_field, category)
+            if encoded_value is not None:
+                state = "selected" if float(encoded_value) >= 0.5 else "not selected"
+                return f"{friendly}: {category_label} ({state})"
+            return f"{friendly}: {category_label}"
+
+    # Handle engineered diagnosis features if present in a future model variant.
+    if text.endswith("_chapter"):
+        diagnosis = text.replace("_chapter", "").replace("diag_", "Diagnosis ")
+        return f"{diagnosis.title()} chapter"
+    return text.replace("_", " ").strip().capitalize()
 
 
 def normalize_binary_shap_values(raw_values: Any, expected_value: Any) -> tuple[np.ndarray, float]:
@@ -431,7 +521,7 @@ def main() -> None:
         st.header("Model information")
         st.write(f"**Model family:** {model_family}")
         st.metric("Development-selected threshold", f"{threshold:.2%}")
-        st.caption("Threshold selected by maximizing F2 on grouped development out-of-fold predictions.")
+        st.caption("Threshold selected by maximizing F2 on grouped development out-of-fold predictions. F2 weights recall more heavily than precision.")
         st.markdown("---")
         st.subheader("Demo presets")
         st.caption("Illustrative synthetic form profiles for demonstrating the interface; not clinical guidance.")
@@ -481,9 +571,18 @@ def main() -> None:
     if prediction is not None:
         st.markdown("## Prediction result")
         result_cols = st.columns(3)
-        result_cols[0].metric("Model-estimated probability", f"{prediction['probability']:.1%}")
+        result_cols[0].metric("Model-estimated probability", f"{prediction['probability']:.2%}")
         result_cols[1].metric("Decision threshold", f"{prediction['threshold']:.2%}")
         result_cols[2].metric("Model classification", "Positive" if prediction["predicted_positive"] else "Negative")
+
+        st.caption("The result below corresponds to the last submitted form values. Edit the form and click Predict again to refresh it.")
+
+        if abs(prediction["probability"] - prediction["threshold"]) <= NEAR_THRESHOLD_MARGIN:
+            st.info(
+                "Near the decision threshold: this model estimate is within one percentage point of the "
+                "F2-selected cutoff. Small changes in inputs may change the positive/negative label. "
+                "This is a threshold-sensitivity note, not a clinical risk band."
+            )
 
         if prediction["predicted_positive"]:
             st.warning(
@@ -501,8 +600,10 @@ def main() -> None:
         context_cols[1].metric("F2-selected threshold", f"{threshold:.2%}")
         st.caption(
             "The approximately 11.1% reference rate describes the dataset-level positive-class prevalence, "
-            "not this encounter's risk. The threshold is a classification operating point, not a probability "
-            "calibration target. Probability calibration has not been established by scale_pos_weight=1.0 alone."
+            "not this encounter's risk. The threshold is an F2-optimized classification operating point, "
+            "not a probability calibration target. Probability calibration has not been established by "
+            "scale_pos_weight=1.0 alone. We therefore show the binary operating decision rather than "
+            "unvalidated low/medium/high clinical risk bands."
         )
 
         with st.expander("What does this result mean?", expanded=False):
@@ -540,7 +641,10 @@ def main() -> None:
                             transformed = transformed.toarray()
                         transformed = np.asarray(transformed, dtype=np.float32)
                         raw_shap_features = preprocessor.get_feature_names_out()
-                        shap_feature_names = [clean_shap_feature_name(name) for name in raw_shap_features]
+                        shap_feature_names = [
+                            clean_shap_feature_name(name, transformed[0, index])
+                            for index, name in enumerate(raw_shap_features)
+                        ]
 
                         # TreeExplainer's default tree_path_dependent explanation uses
                         # the model's raw output (typically log-odds for binary XGBoost).

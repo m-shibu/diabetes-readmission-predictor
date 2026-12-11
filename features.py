@@ -1,7 +1,8 @@
 """Reusable, deployment-safe feature engineering for the CSE431 readmission project.
 
 Keep this file beside app.py in the Streamlit deployment repository. The saved
-scikit-learn pipeline references this module as ``features.ClinicalFeatureEngineer``.
+scikit-learn pipeline references this module as ``features.ClinicalFeatureEngineer`` and the
+saved probability calibrator references it as ``features.RiskCalibrator``.
 """
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
 from sklearn.utils.validation import check_is_fitted
 
 MEDICATION_COLUMNS = [
@@ -281,8 +284,18 @@ def clean_shap_feature_name(name: object, encoded_value: float | None = None) ->
     if "__" in text:
         text = text.split("__", 1)[1]
 
+    if text.startswith("missingindicator_"):
+        return "Missing-value flag: " + clean_shap_feature_name(text[len("missingindicator_"):])
+
     if text in SHAP_ENGINEERED_LABELS:
         return SHAP_ENGINEERED_LABELS[text]
+
+    for diag_col in ("diag_1_chapter", "diag_2_chapter", "diag_3_chapter"):
+        if text.startswith(diag_col + "_"):
+            chapter = text[len(diag_col) + 1:]
+            if chapter == "infrequent_sklearn":
+                chapter = "Other (rare categories grouped)"
+            return f"{SHAP_ENGINEERED_LABELS[diag_col]}: {chapter}"
 
     for raw_field in sorted(SHAP_FRIENDLY_RAW_LABELS, key=len, reverse=True):
         friendly = SHAP_FRIENDLY_RAW_LABELS[raw_field]
@@ -291,7 +304,10 @@ def clean_shap_feature_name(name: object, encoded_value: float | None = None) ->
         prefix = raw_field + "_"
         if text.startswith(prefix):
             category = text[len(prefix):]
-            if raw_field in ADMIN_CATEGORY_LABELS or raw_field in {
+            if category == "infrequent_sklearn":
+                # OneHotEncoder(min_frequency=...) pools rare categories under this name.
+                category_label = "Other (rare categories grouped)"
+            elif raw_field in ADMIN_CATEGORY_LABELS or raw_field in {
                 "admission_type_id", "admission_source_id"
             }:
                 category_label = format_admin_category_label(raw_field, category)
@@ -334,3 +350,86 @@ def clean_shap_feature_name(name: object, encoded_value: float | None = None) ->
         diagnosis = text.replace("_chapter", "").replace("diag_", "Diagnosis ")
         return f"{diagnosis.title()} chapter"
     return text.replace("_", " ").strip().capitalize()
+
+
+# ---------------------------------------------------------------------------
+# Grouping transformed (one-hot) SHAP columns back to the feature they came from.
+# ---------------------------------------------------------------------------
+def shap_source_feature(name: object, engineered_columns: Iterable[str]) -> str:
+    """Return the engineered column that a transformed pipeline column came from.
+
+    ``categorical__discharge_disposition_id_Discharged to home`` and
+    ``categorical__discharge_disposition_id_infrequent_sklearn`` both map to
+    ``discharge_disposition_id``; ``numeric__missingindicator_x`` maps to ``x``.
+    """
+    text = str(name)
+    if "__" in text:
+        text = text.split("__", 1)[1]
+    if text.startswith("missingindicator_"):
+        text = text[len("missingindicator_"):]
+    columns = list(engineered_columns)
+    if text in columns:
+        return text
+    # Longest prefix first so ``diag_1_chapter`` wins over ``diag_1``.
+    for column in sorted(columns, key=len, reverse=True):
+        if text.startswith(column + "_"):
+            return column
+    return text
+
+
+def friendly_source_label(column: object) -> str:
+    """Readable label for an engineered column (used for grouped SHAP charts)."""
+    column = str(column)
+    if column in SHAP_ENGINEERED_LABELS:
+        return SHAP_ENGINEERED_LABELS[column]
+    if column in SHAP_FRIENDLY_RAW_LABELS:
+        return SHAP_FRIENDLY_RAW_LABELS[column]
+    return column.replace("_", " ").strip().capitalize()
+
+
+# ---------------------------------------------------------------------------
+# Probability calibration. Fitted on development out-of-fold probabilities only.
+# ---------------------------------------------------------------------------
+class RiskCalibrator(BaseEstimator):
+    """Monotone map from a model's raw score to a calibrated readmission probability.
+
+    method="identity": no change. method="sigmoid": Platt scaling (logistic
+    regression on the logit of the raw probability). method="isotonic": isotonic
+    regression. The decision threshold is still applied to the RAW score; this
+    object only produces the probability that is displayed as a risk.
+    """
+
+    def __init__(self, method: str = "sigmoid"):
+        self.method = method
+
+    @staticmethod
+    def _logit(p):
+        p = np.clip(np.asarray(p, dtype="float64"), 1e-6, 1 - 1e-6)
+        return np.log(p / (1.0 - p))
+
+    def fit(self, probabilities, y):
+        probabilities = np.asarray(probabilities, dtype="float64")
+        y = np.asarray(y).astype(int)
+        if self.method == "identity":
+            self.model_ = None
+        elif self.method == "sigmoid":
+            self.model_ = LogisticRegression(C=1e6, max_iter=1000).fit(
+                self._logit(probabilities).reshape(-1, 1), y
+            )
+        elif self.method == "isotonic":
+            self.model_ = IsotonicRegression(
+                y_min=0.0, y_max=1.0, out_of_bounds="clip"
+            ).fit(probabilities, y)
+        else:
+            raise ValueError("method must be 'identity', 'sigmoid' or 'isotonic'")
+        self.is_fitted_ = True
+        return self
+
+    def predict(self, probabilities):
+        check_is_fitted(self, "is_fitted_")
+        probabilities = np.asarray(probabilities, dtype="float64")
+        if self.method == "identity":
+            return probabilities
+        if self.method == "sigmoid":
+            return self.model_.predict_proba(self._logit(probabilities).reshape(-1, 1))[:, 1]
+        return self.model_.predict(probabilities)

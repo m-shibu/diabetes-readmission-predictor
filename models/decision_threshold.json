@@ -1,0 +1,11 @@
+{
+  "positive_class": 1,
+  "threshold": 0.08556554466485977,
+  "threshold_applies_to": "RAW pipeline.predict_proba score (not the calibrated risk)",
+  "selection_method": "maximize F2 on development-set grouped out-of-fold probabilities",
+  "calibration_method": "identity",
+  "calibrated_risk_at_threshold": 0.08556554466485977,
+  "calibrator_file": "risk_calibrator.joblib",
+  "display_rule": "show calibrator.predict([raw_score])[0] as the estimated risk",
+  "clinical_validation": false
+}

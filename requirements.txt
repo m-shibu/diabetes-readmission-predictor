@@ -1,4 +1,4 @@
-# Exact versions for the serialized model artifacts (Python 3.12).
+# Trained with Python 3.13.18; use the same minor version when deploying.
 numpy==2.4.6
 pandas==2.2.3
 scikit-learn==1.6.1
@@ -6,7 +6,5 @@ scipy==1.16.3
 xgboost==2.1.4
 shap==0.54.1
 joblib==1.6.0
-
-# Streamlit API used by the application, including image width controls.
 streamlit>=1.41,<2.0
 matplotlib>=3.8,<4.0
